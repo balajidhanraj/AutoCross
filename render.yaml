@@ -1,0 +1,53 @@
+services:
+  - type: web
+    name: autocross
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: TZ
+        value: Asia/Kolkata
+      - key: HEADLESS_BROWSER
+        value: "true"
+      - key: MODE
+        value: PAPER
+      - key: BOT_SOURCE
+        value: BOTH
+      - key: BOT_BOX_MODE
+        value: CROSS
+      - key: OPTION_RISK_RUPEES
+        value: "1500"
+      - key: OPTION_REWARD_RUPEES
+        value: "4500"
+      - key: OPTION_T1_LOCK_RUPEES
+        value: "650"
+      - key: NIFTY_LOTS
+        value: "1"
+      - key: MAX_LOTS
+        value: "2"
+      - key: UI_PIN
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: SHOONYA_USER_ID
+        sync: false
+      - key: SHOONYA_ACCOUNT_ID
+        sync: false
+      - key: SHOONYA_PASSWORD
+        sync: false
+      - key: SHOONYA_TOTP_SECRET
+        sync: false
+      - key: SHOONYA_API_KEY
+        sync: false
+      - key: SHOONYA_SECRET_KEY
+        sync: false
+      - key: SHOONYA_REDIRECT_URI
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false

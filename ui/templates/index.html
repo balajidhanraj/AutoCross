@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AutoCross Terminal</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>AutoCross — NIFTY 50 Options Terminal</h1>
+      <div class="sub">
+        <span id="mode-pill" class="pill paper">PAPER</span>
+        <span id="run-pill" class="pill paper">ACTIVE</span>
+        <span id="auth-pill" class="pill warn">AUTH: CHECKING</span>
+        <span id="ws-pill" class="pill warn">WS: OFF</span>
+        <span class="mono" style="margin-left:8px;">IP: <span id="pub-ip">—</span></span>
+      </div>
+    </div>
+    <div class="btn-row" style="margin:0;align-items:center;">
+      <input id="pin-input" type="password" placeholder="UI PIN" style="width:100px;" />
+      <button class="btn primary" onclick="unlockPin()">Unlock PIN</button>
+      <span id="pin-status" class="sub"></span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Market &amp; Strategy Levels</h2>
+      <div class="metric"><span>NIFTY Spot</span><span class="mono" id="spot-ltp">—</span></div>
+      <div class="metric"><span>Box VAH / VAL</span><span class="mono" id="box-levels">—</span></div>
+      <div class="metric"><span>HTF Ceil / Floor</span><span class="mono" id="htf-levels">—</span></div>
+      <div class="metric"><span>ATR(14)</span><span class="mono" id="atr14">—</span></div>
+      <div class="metric"><span>Signals Today / T1</span><span class="mono" id="sig-count">—</span></div>
+      <div class="metric"><span>Day Realized P&amp;L</span><span class="mono" id="day-pnl">—</span></div>
+      <div class="btn-row">
+        <button class="btn primary" onclick="postCtrl('/api/control/start')">Start</button>
+        <button class="btn" onclick="postCtrl('/api/control/pause')">Pause</button>
+        <button class="btn" onclick="toggleMode()">Toggle PAPER/LIVE</button>
+        <button class="btn danger" onclick="panicExit()">Panic Kill Switch</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Active Option Position</h2>
+      <div id="pos-body"><div class="sub">No active option position.</div></div>
+    </div>
+
+    <div class="card">
+      <h2>Shoonya OAuth Session</h2>
+      <div class="metric"><span>Status</span><span class="mono" id="login-status">—</span></div>
+      <div class="btn-row">
+        <button class="btn primary" onclick="autoLogin()">Auto TOTP Login</button>
+        <button class="btn" onclick="openOAuthUrl()">Open OAuth URL</button>
+      </div>
+      <div class="btn-row" style="margin-top:10px;">
+        <input id="oauth-code" type="text" placeholder="Paste ?code=... or redirect URL" style="flex:1;" />
+        <button class="btn" onclick="submitOAuthCode()">Exchange</button>
+      </div>
+    </div>
+
+    <div class="card full">
+      <h2>Strategy &amp; Option Exit Config (Secrets Redacted)</h2>
+      <div class="cfg-grid" id="cfg-grid"></div>
+      <div class="btn-row" style="margin-top:10px;">
+        <button class="btn primary" onclick="saveConfig()">Save &amp; Apply</button>
+        <span id="cfg-msg" class="sub"></span>
+      </div>
+    </div>
+
+    <div class="card full">
+      <h2>Diagnostics (Backtest Stats &amp; Day Replay)</h2>
+      <div class="btn-row">
+        <input id="diag-days" type="number" value="30" min="1" max="90" style="width:75px;" />
+        <button class="btn" onclick="loadStats()">Run Stats</button>
+        <input id="diag-date" type="date" />
+        <button class="btn" onclick="loadDay()">Replay Day</button>
+      </div>
+      <div id="diag-out" class="sub" style="margin-top:10px;">Click Run Stats or Replay Day.</div>
+    </div>
+
+    <div class="card full">
+      <h2>Live Engine Logs</h2>
+      <div id="logs" class="mono"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+let currentMode = "PAPER";
+const EDITABLE = [
+  "bot_source","bot_box_mode","bot_swing","bot_box_candles","bot_trend_filter",
+  "bot_daily_limit","bot_hard_cap","nifty_lots","max_lots",
+  "use_option_exit","option_risk_rupees","option_reward_rupees","option_t1_lock_rupees",
+  "option_be_after_r","option_trail_after_r","option_trail_r","nifty_entry_start","nifty_entry_end","nifty_squareoff"
+];
+let cfgRendered = false;
+
+function pinHeaders() {
+  const pin = document.getElementById("pin-input").value.trim();
+  const h = {"Content-Type": "application/json"};
+  if (pin) h["X-UI-Pin"] = pin;
+  return h;
+}
+async function unlockPin() {
+  const pin = document.getElementById("pin-input").value.trim();
+  const r = await fetch("/api/auth/verify-pin", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({pin})
+  });
+  document.getElementById("pin-status").textContent = r.ok ? "Unlocked" : "Invalid PIN";
+}
+async function postCtrl(url, bodyObj) {
+  const r = await fetch(url, {
+    method: "POST",
+    headers: pinHeaders(),
+    body: bodyObj ? JSON.stringify(bodyObj) : "{}"
+  });
+  const d = await r.json();
+  if (!r.ok) alert(d.detail || "Action failed");
+  refresh();
+}
+async function toggleMode() {
+  const target = currentMode === "LIVE" ? "PAPER" : "LIVE";
+  if (target === "LIVE" && !confirm("Switch to LIVE mode? Real orders will be sent to Shoonya.")) return;
+  await postCtrl("/api/control/mode", {mode: target});
+}
+async function panicExit() {
+  if (!confirm("Square off active position and pause trading immediately?")) return;
+  await postCtrl("/api/control/panic-exit");
+}
+async function autoLogin() {
+  const r = await fetch("/api/auth/login", {method: "POST", headers: pinHeaders()});
+  const d = await r.json();
+  alert(d.msg || d.detail || "Done");
+  refresh();
+}
+async function openOAuthUrl() {
+  const r = await fetch("/api/auth/oauth-url", {headers: pinHeaders()});
+  const d = await r.json();
+  if (d.url) window.open(d.url, "_blank");
+  else alert(d.detail || "Unavailable");
+}
+async function submitOAuthCode() {
+  const code_or_url = document.getElementById("oauth-code").value.trim();
+  await postCtrl("/api/auth/oauth-code", {code_or_url});
+  document.getElementById("oauth-code").value = "";
+}
+function renderCfg(cfg) {
+  if (cfgRendered || !cfg) return;
+  const grid = document.getElementById("cfg-grid");
+  grid.innerHTML = "";
+  for (const k of EDITABLE) {
+    const div = document.createElement("div");
+    div.className = "cfg-item";
+    div.innerHTML = `<label>${k}</label><input id="cfg-${k}" value="${cfg[k] ?? ''}" />`;
+    grid.appendChild(div);
+  }
+  cfgRendered = true;
+}
+async function saveConfig() {
+  const updates = {};
+  for (const k of EDITABLE) {
+    const el = document.getElementById("cfg-" + k);
+    if (el) updates[k] = el.value;
+  }
+  const r = await fetch("/api/control/config", {
+    method: "POST",
+    headers: pinHeaders(),
+    body: JSON.stringify({updates})
+  });
+  const d = await r.json();
+  document.getElementById("cfg-msg").textContent = r.ok ? "Saved & applied." : (d.detail || "Failed");
+}
+async function loadStats() {
+  const days = document.getElementById("diag-days").value || 30;
+  const r = await fetch("/api/diagnostics/stats?days=" + encodeURIComponent(days));
+  const d = await r.json();
+  if (!r.ok) { document.getElementById("diag-out").textContent = d.detail || "Error"; return; }
+  const s = d.summary || {};
+  document.getElementById("diag-out").innerHTML =
+    `<div class="mono">Candles: ${d.candles} | Trades: ${d.trades} | Chart Win%: ${s.chart_win_rate_pct ?? "-"}% | Option Net: Rs ${s.option_net_rupees ?? 0} | PF: ${s.profit_factor ?? "-"} | MaxDD: Rs ${s.max_drawdown_rupees ?? 0}</div>`;
+}
+async function loadDay() {
+  const day = document.getElementById("diag-date").value;
+  const r = await fetch("/api/diagnostics/day?day=" + encodeURIComponent(day));
+  const d = await r.json();
+  if (!r.ok) { document.getElementById("diag-out").textContent = d.detail || "Error"; return; }
+  const evRows = (d.rows || []).filter(x => x.events && x.events.length);
+  document.getElementById("diag-out").innerHTML = evRows.length
+    ? evRows.map(x => `<div class="mono">${x.time} | C=${x.c} | Box ${x.val}-${x.vah} | ${x.events.map(e => e.event + ' ' + e.side + ' (' + e.reason + ')').join(', ')}</div>`).join("")
+    : `<div class="mono">No entry/exit events for ${d.day} (${(d.rows || []).length} candles).</div>`;
+}
+async function refresh() {
+  try {
+    const [sr, lr] = await Promise.all([fetch("/api/status"), fetch("/api/logs?limit=150")]);
+    const s = await sr.json();
+    const l = await lr.json();
+
+    currentMode = s.mode;
+    const mp = document.getElementById("mode-pill");
+    mp.textContent = s.mode;
+    mp.className = "pill " + (s.mode === "LIVE" ? "live" : "paper");
+
+    const rp = document.getElementById("run-pill");
+    rp.textContent = s.paused ? "PAUSED" : "ACTIVE";
+    rp.className = "pill " + (s.paused ? "warn" : "paper");
+
+    const ap = document.getElementById("auth-pill");
+    ap.textContent = "AUTH: " + (s.auth_ok ? "OK" : "OFF");
+    ap.className = "pill " + (s.auth_ok ? "paper" : "warn");
+
+    const wp = document.getElementById("ws-pill");
+    wp.textContent = "WS: " + (s.ws_connected ? "LIVE" : "OFF");
+    wp.className = "pill " + (s.ws_connected ? "paper" : "warn");
+
+    document.getElementById("pub-ip").textContent = s.public_ip || "—";
+    document.getElementById("login-status").textContent = s.login_status || "—";
+    document.getElementById("spot-ltp").textContent = s.spot_ltp ?? "—";
+    const st = s.strategy || {};
+    document.getElementById("box-levels").textContent = `${st.box_val ?? "—"} / ${st.box_vah ?? "—"}`;
+    document.getElementById("htf-levels").textContent = `${st.htf_floor ?? "—"} / ${st.htf_ceil ?? "—"}`;
+    document.getElementById("atr14").textContent = st.atr14 ?? "—";
+    document.getElementById("sig-count").textContent = `${st.signals_today ?? 0} / ${st.t1_today ?? 0}`;
+
+    const pnl = Number(s.daily_realized_pnl || 0);
+    const pnlEl = document.getElementById("day-pnl");
+    pnlEl.textContent = `Rs ${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}`;
+    pnlEl.className = "mono " + (pnl < 0 ? "down" : "up");
+
+    const pos = s.position;
+    const m = s.option_metrics || {};
+    if (!pos) {
+      document.getElementById("pos-body").innerHTML = '<div class="sub">No active option position.</div>';
+    } else {
+      const uPnl = m.pnl_rupees ?? 0;
+      const cls = uPnl < 0 ? "down" : "up";
+      document.getElementById("pos-body").innerHTML = `
+        <div class="metric"><span>Symbol</span><span class="mono">${pos.symbol} x${pos.qty}</span></div>
+        <div class="metric"><span>Entry / Peak</span><span class="mono">${pos.entry_px} / ${m.peak_px ?? pos.peak_px}</span></div>
+        <div class="metric"><span>Option LTP</span><span class="mono">${m.ltp ?? "—"}</span></div>
+        <div class="metric"><span>Unrealized P&amp;L</span><span class="mono ${cls}">Rs ${uPnl >= 0 ? "+" : ""}${uPnl} (${m.pnl_pct ?? 0}%)</span></div>
+        <div class="metric"><span>Stop / Target</span><span class="mono">${m.stop_px ?? "—"} / ${m.target_px ?? "—"}</span></div>
+        <div class="metric"><span>Lock / Trail Arm</span><span class="mono">${m.lock_px ?? "—"} / ${m.trail_arm_px ?? "—"}</span></div>
+      `;
+    }
+    renderCfg(s.config);
+
+    const logBox = document.getElementById("logs");
+    logBox.innerHTML = (l.logs || []).map(x => {
+      const cls = x.level === "ERROR" || x.level === "CRITICAL" ? "log-err" : (x.level === "WARNING" ? "log-warn" : (x.message.includes("CONFIRMED") ? "log-ok" : ""));
+      return `<div class="${cls}">${x.timestamp} | ${x.level} | ${x.message}</div>`;
+    }).join("");
+    logBox.scrollTop = logBox.scrollHeight;
+  } catch (e) {}
+}
+refresh();
+setInterval(refresh, 2500);
+</script>
+</body>
+</html>
