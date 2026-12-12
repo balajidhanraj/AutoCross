@@ -33,4 +33,4 @@ pytest tests/ -v
 ```
 
 ## Render Deployment
-Deploy directly using `render.yaml` (`autocross` Docker web service, `/health` check, `singapore` region) and configure `RENDER_APP_URL` in GitHub Actions variables for `.github/workflows/keepalive_render.yml`.
+Deploy directly using `render.yaml` (`autocross` Docker web service, `/health` check, `frankfurt` region) and configure `RENDER_APP_URL` in GitHub Actions variables for `.github/workflows/keepalive_render.yml`.

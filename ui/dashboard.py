@@ -121,7 +121,7 @@ def create_app(orchestrator: Any) -> FastAPI:
 
     @app.post("/api/control/panic-exit", dependencies=[Depends(_require_pin)])
     def control_panic_exit() -> Dict[str, Any]:
-        ok = orchestrator.risk_manager.panic_exit_all("PANIC_KILL_SWITCH")
+        ok = orchestrator.panic_exit_all("PANIC_KILL_SWITCH")
         return {"ok": ok, "paused": True}
 
     @app.post("/api/control/config", dependencies=[Depends(_require_pin)])

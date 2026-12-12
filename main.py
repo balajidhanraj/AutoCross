@@ -15,7 +15,7 @@ import uvicorn
 from broker.auth import ShoonyaAuthenticator
 from broker.instrument_mapper import InstrumentMapper
 from broker.shoonya_client import ShoonyaClient
-from config.settings import IST, AppSettings, is_nse_trading_day, load_settings
+from config.settings import IST, RUNTIME_EDITABLE_KEYS, AppSettings, is_nse_trading_day, load_settings
 from engine.option_exit_manager import OptionExitManager
 from engine.risk_manager import RiskManager
 from engine.strategy_cross import (
@@ -85,12 +85,19 @@ class AutoCrossOrchestrator:
         self.public_ip: str = "detecting..."
         self.previous_public_ip: str = ""
 
+        self._env_baseline_config: Dict[str, Any] = {
+            k: getattr(self.settings, k) for k in RUNTIME_EDITABLE_KEYS
+        }
+        self._runtime_config_overrides: Dict[str, Any] = {}
+        self._tracked_position_key: Optional[Tuple[str, Any]] = None
+
         self.client.subscribe([INDEX_KEY])
         self.client.register_reauth_callback(self._handle_reauth)
         self.auth.register_token_persist_callback(self._on_token_persisted)
-        self.risk_manager.register_state_change_callback(self._persist_state)
+        self.risk_manager.register_state_change_callback(self._on_risk_state_change)
 
         restored_token = self._restore_state()
+        self._tracked_position_key = self._current_position_key()
         if self.settings.shoonya_user_id and restored_token:
             try:
                 self.auth.load_cached_token(external_payload=restored_token)
@@ -105,13 +112,37 @@ class AutoCrossOrchestrator:
     def _on_token_persisted(self, _payload: Dict[str, Any]) -> None:
         self._persist_state()
 
+    def _current_position_key(self) -> Optional[Tuple[str, Any]]:
+        pos = self.risk_manager.position
+        if not pos:
+            return None
+        return (str(pos.get("symbol") or ""), pos.get("opened"))
+
+    def _on_risk_state_change(self) -> None:
+        with self._lock:
+            cur_key = self._current_position_key()
+            if cur_key != self._tracked_position_key:
+                self._tracked_position_key = cur_key
+                self.option_exit.reset_freshness()
+        self._persist_state()
+
+    def _record_config_overrides(self, applied: Dict[str, Any]) -> None:
+        for key, val in applied.items():
+            if key not in RUNTIME_EDITABLE_KEYS:
+                continue
+            if val != self._env_baseline_config.get(key):
+                self._runtime_config_overrides[key] = val
+            else:
+                self._runtime_config_overrides.pop(key, None)
+
     def _restore_state(self) -> Optional[Dict[str, Any]]:
         state = self.state_store.load()
         if not state:
             return None
-        if isinstance(state.get("config_overrides"), dict):
+        if isinstance(state.get("config_overrides"), dict) and state["config_overrides"]:
             try:
-                self.settings.apply_runtime_updates(state["config_overrides"])
+                applied, _ = self.settings.apply_runtime_updates(state["config_overrides"])
+                self._record_config_overrides(applied)
                 self.strategy.P = CrossParams.from_settings(self.settings)
             except Exception as exc:
                 logger.warning("Failed restoring config overrides: %s", exc)
@@ -131,7 +162,7 @@ class AutoCrossOrchestrator:
                     token_payload = None
             payload = {
                 "updated_at": datetime.now(IST).isoformat(timespec="seconds"),
-                "config_overrides": self.settings.public_config_dict(),
+                "config_overrides": dict(self._runtime_config_overrides),
                 "risk": self.risk_manager.export_state(),
                 "oauth_token": token_payload,
             }
@@ -162,10 +193,35 @@ class AutoCrossOrchestrator:
         if self.public_ip == "detecting...":
             self.public_ip = "unknown"
 
+    def _start_market_feed_if_ready(self, now_ist: Optional[datetime] = None) -> bool:
+        """Start WebSocket and backfill 5m history once per trading day after auth."""
+        dt = now_ist or datetime.now(IST)
+        today = dt.date()
+        with self._lock:
+            if not self.auth.is_authenticated:
+                return False
+            if not is_nse_trading_day(today) or not (dt_time(9, 14) <= dt.time() <= dt_time(15, 35)):
+                return False
+            if self._milestone_done.get("ws") == today:
+                return False
+            self._milestone_done["ws"] = today
+
+        try:
+            self.client.start_websocket()
+            self._backfill_history(HIST_DAYS)
+            return True
+        except Exception:
+            logger.exception("Failed starting market feed / backfilling history")
+            with self._lock:
+                if self._milestone_done.get("ws") == today:
+                    self._milestone_done.pop("ws", None)
+            return False
+
     def handle_oauth_callback(self, code_or_url: str) -> Tuple[bool, str]:
         try:
             self.auth.exchange_oauth_code(code_or_url)
             self._persist_state()
+            self._start_market_feed_if_ready()
             return True, "Shoonya OAuth session active."
         except Exception as exc:
             return False, str(exc)
@@ -174,6 +230,7 @@ class AutoCrossOrchestrator:
         tok = self.auth.ensure_authenticated(force_refresh=True)
         if tok:
             self._persist_state()
+            self._start_market_feed_if_ready()
             return True, f"Authenticated ({self.settings.shoonya_user_id})."
         return False, self.auth.last_login_status
 
@@ -185,15 +242,24 @@ class AutoCrossOrchestrator:
     def set_mode(self, mode: str) -> str:
         with self._lock:
             applied, _ = self.settings.apply_runtime_updates({"mode": mode})
+            self._record_config_overrides(applied)
             self._persist_state()
             return str(applied["mode"])
 
     def update_runtime_config(self, updates: Dict[str, Any]) -> Tuple[Dict[str, Any], list[str]]:
         with self._lock:
             applied, ignored = self.settings.apply_runtime_updates(updates)
+            self._record_config_overrides(applied)
             self.strategy.P = CrossParams.from_settings(self.settings)
             self._persist_state()
             return applied, ignored
+
+    def panic_exit_all(self, reason: str = "PANIC_KILL_SWITCH") -> bool:
+        ok = self.risk_manager.panic_exit_all(reason)
+        if ok:
+            self.strategy.live = False
+            self.option_exit.reset_freshness()
+        return ok
 
     def fetch_candles(self, days_back: int = 0, window: Optional[Tuple[int, int]] = None) -> int:
         if not self.auth.is_authenticated:
@@ -302,7 +368,9 @@ class AutoCrossOrchestrator:
         ev: list[Dict[str, Any]] = []
         self.strategy.track(spot, spot, spot, ev, int(now))
         for item in ev:
-            self.risk_manager.handle_strategy_event(item, spot_price=spot)
+            ok = self.risk_manager.handle_strategy_event(item, spot_price=spot)
+            if item.get("event") == "EXIT" and ok:
+                self.option_exit.reset_freshness()
 
     def _run_scheduler_loop(self) -> None:
         logger.info("AutoCross scheduler loop started (%s mode)", self.settings.mode)
@@ -325,11 +393,8 @@ class AutoCrossOrchestrator:
                         except Exception as exc:
                             logger.warning("Morning NFO master load failed: %s", exc)
 
-                    if now_ist.time() >= dt_time(9, 14) and self._milestone_done.get("ws") != today:
-                        self._milestone_done["ws"] = today
-                        if self.auth.is_authenticated:
-                            self.client.start_websocket()
-                            self._backfill_history(HIST_DAYS)
+                    if dt_time(9, 14) <= now_ist.time() <= dt_time(15, 35) and self._milestone_done.get("ws") != today:
+                        self._start_market_feed_if_ready(now_ist)
 
                     if dt_time(9, 15) <= now_ist.time() <= dt_time(15, 35):
                         now_m = time.monotonic()
@@ -344,8 +409,9 @@ class AutoCrossOrchestrator:
                             self.risk_manager.reconcile_positions()
 
                     if self.risk_manager.past_squareoff(now_ist) and self.risk_manager.position:
-                        self.risk_manager.execute_exit("SQUARE-OFF time")
-                        self.strategy.live = False
+                        if self.risk_manager.execute_exit("SQUARE-OFF time"):
+                            self.strategy.live = False
+                            self.option_exit.reset_freshness()
 
                     if now_ist.time() >= dt_time(15, 35) and self._milestone_done.get("eod") != today:
                         self._milestone_done["eod"] = today

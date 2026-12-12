@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -228,5 +229,156 @@ def test_dashboard_health_pin_auth_and_secret_redaction(tmp_path: Path) -> None:
 
     try:
         asyncio.run(_run())
+    finally:
+        orch.stop()
+
+
+def test_late_manual_oauth_starts_websocket_and_backfill(tmp_path: Path) -> None:
+    class _LateAuthFakeAPI(_FakeAPI):
+        def __init__(self) -> None:
+            super().__init__()
+            self.access_token = ""
+            self.susertoken = ""
+            self._quick_susertoken = ""
+            self.ws_started = 0
+            self.tp_calls = 0
+
+        def getAccessToken(self, code: str) -> Dict[str, Any]:
+            return {"stat": "Ok", "access_token": f"tok-{code}", "susertoken": f"stok-{code}"}
+
+        def injectOAuthHeader(
+            self,
+            access_token: str,
+            user_id: str,
+            account_id: str,
+            susertoken: str = "",
+            use_bearer: bool = True,
+        ) -> None:
+            self.access_token = access_token if use_bearer else ""
+            self.susertoken = susertoken or access_token
+            self._use_bearer = bool(use_bearer and access_token)
+
+        def start_websocket(self, *args: Any, **kwargs: Any) -> None:
+            self.ws_started += 1
+
+        def get_time_price_series(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+            self.tp_calls += 1
+            return []
+
+    settings = _make_settings(tmp_path, mode="PAPER")
+    orch = AutoCrossOrchestrator(settings=settings)
+    fake_api = _LateAuthFakeAPI()
+    orch.client.api = fake_api
+    orch.auth.api = fake_api
+    try:
+        tue_0915 = IST.localize(datetime(2026, 12, 8, 9, 15, 0))
+        tue_0922 = IST.localize(datetime(2026, 12, 8, 9, 22, 0))
+        tue_0925 = IST.localize(datetime(2026, 12, 8, 9, 25, 0))
+        tue_1600 = IST.localize(datetime(2026, 12, 8, 16, 0, 0))
+        sun_1000 = IST.localize(datetime(2026, 12, 13, 10, 0, 0))
+
+        # Before auth, 09:15 must NOT lock out the "ws" milestone for the day
+        assert orch._start_market_feed_if_ready(now_ist=tue_0915) is False
+        assert fake_api.ws_started == 0
+        assert "ws" not in orch._milestone_done
+
+        # Late manual OAuth exchange authenticates session
+        ok, _ = orch.handle_oauth_callback("https://example.com/callback?code=ABC123")
+        assert ok is True
+        assert orch.auth.is_authenticated is True
+        ws_after_cb = fake_api.ws_started
+        tp_after_cb = fake_api.tp_calls
+
+        # Outside market hours / weekend must stay gated
+        assert orch._start_market_feed_if_ready(now_ist=tue_1600) is False
+        assert orch._start_market_feed_if_ready(now_ist=sun_1000) is False
+
+        # Once authenticated during trading hours, WS + backfill start once for that day
+        assert orch._start_market_feed_if_ready(now_ist=tue_0922) is True
+        assert fake_api.ws_started == ws_after_cb + 1
+        assert fake_api.tp_calls >= tp_after_cb + 1
+
+        # Subsequent calls same day do not duplicate WS startup
+        assert orch._start_market_feed_if_ready(now_ist=tue_0925) is False
+        assert fake_api.ws_started == ws_after_cb + 1
+    finally:
+        orch.stop()
+
+
+def test_config_overrides_only_persist_explicit_changes(tmp_path: Path) -> None:
+    settings1 = _make_settings(tmp_path, mode="PAPER", nifty_lots=1, option_risk_rupees=1500.0)
+    orch1 = AutoCrossOrchestrator(settings=settings1)
+    try:
+        orch1.set_paused(True)
+        state_file = Path(settings1.data_dir) / "runtime_state.json"
+        saved1 = json.loads(state_file.read_text(encoding="utf-8"))
+        assert saved1["config_overrides"] == {}
+
+        orch1.update_runtime_config({"option_risk_rupees": 2000.0, "nifty_lots": 1})
+        saved2 = json.loads(state_file.read_text(encoding="utf-8"))
+        assert saved2["config_overrides"] == {"option_risk_rupees": 2000.0}
+    finally:
+        orch1.stop()
+
+    # Redeploy with updated env baseline (nifty_lots=2, mode=LIVE): non-overridden env vars must win
+    settings2 = _make_settings(tmp_path, mode="LIVE", nifty_lots=2, option_risk_rupees=1500.0)
+    orch2 = AutoCrossOrchestrator(settings=settings2)
+    try:
+        assert orch2.settings.mode == "LIVE"
+        assert orch2.settings.nifty_lots == 2
+        assert orch2.settings.option_risk_rupees == 2000.0
+
+        # Reverting override back to baseline clears it from persisted overrides
+        orch2.update_runtime_config({"option_risk_rupees": 1500.0})
+        saved3 = json.loads((Path(settings2.data_dir) / "runtime_state.json").read_text(encoding="utf-8"))
+        assert saved3["config_overrides"] == {}
+    finally:
+        orch2.stop()
+
+
+def test_option_exit_freshness_resets_across_trades_and_panic_exit(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path, mode="PAPER")
+    orch = AutoCrossOrchestrator(settings=settings)
+    orch.client.api = _FakeAPI()
+    orch.auth.api = orch.client.api
+    orch.mapper.load_contracts_directly(
+        [
+            OptionContract(
+                token="52821",
+                tradingsymbol="NIFTY15DEC26C26000",
+                option_type="CE",
+                strike=26000,
+                expiry=date(2099, 12, 31),
+                lot_size=65,
+            )
+        ]
+    )
+    orch.client.update_ltp("NFO|52821", 150.0)
+    try:
+        assert orch.risk_manager.execute_entry(
+            {"event": "ENTRY", "side": "BUY", "id": 1, "reason": "VAH break"},
+            spot_price=26000.0,
+        )
+        orch.strategy.live = True
+        orch.option_exit.record_fresh_price(now=1000.0)
+        assert orch.option_exit.opt_ok_t == 1000.0
+
+        assert orch.panic_exit_all("TEST_PANIC") is True
+        assert orch.risk_manager.position is None
+        assert orch.strategy.live is False
+        assert orch.option_exit.opt_ok_t == 0.0
+
+        orch.set_paused(False)
+        orch.option_exit.record_fresh_price(now=2000.0)
+        assert orch.risk_manager.execute_entry(
+            {"event": "ENTRY", "side": "BUY", "id": 2, "reason": "HTF break"},
+            spot_price=26000.0,
+        )
+        assert orch.option_exit.opt_ok_t == 0.0
+
+        # Non-position state changes (like pausing) must NOT wipe active freshness
+        orch.option_exit.record_fresh_price(now=3000.0)
+        orch.set_paused(True)
+        assert orch.option_exit.opt_ok_t == 3000.0
     finally:
         orch.stop()

@@ -3,7 +3,7 @@ services:
     name: autocross
     runtime: docker
     plan: free
-    region: singapore
+    region: frankfurt
     branch: main
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
