@@ -15,7 +15,14 @@ import uvicorn
 from broker.auth import ShoonyaAuthenticator
 from broker.instrument_mapper import InstrumentMapper
 from broker.shoonya_client import ShoonyaClient
-from config.settings import IST, RUNTIME_EDITABLE_KEYS, AppSettings, is_nse_trading_day, load_settings
+from config.settings import (
+    CREDENTIAL_KEYS,
+    IST,
+    RUNTIME_EDITABLE_KEYS,
+    AppSettings,
+    is_nse_trading_day,
+    load_settings,
+)
 from engine.option_exit_manager import OptionExitManager
 from engine.risk_manager import RiskManager
 from engine.strategy_cross import (
@@ -89,6 +96,7 @@ class AutoCrossOrchestrator:
             k: getattr(self.settings, k) for k in RUNTIME_EDITABLE_KEYS
         }
         self._runtime_config_overrides: Dict[str, Any] = {}
+        self._saved_credentials: Dict[str, str] = {}
         self._tracked_position_key: Optional[Tuple[str, Any]] = None
 
         self.client.subscribe([INDEX_KEY])
@@ -135,10 +143,53 @@ class AutoCrossOrchestrator:
             else:
                 self._runtime_config_overrides.pop(key, None)
 
+    def _sync_credential_clients(self) -> None:
+        api = self.client.api
+        api.username = self.settings.shoonya_user_id
+        api.account_id = self.settings.effective_account_id
+        api.api_key = self.settings.shoonya_api_key
+        api.secret_key = self.settings.shoonya_secret_key
+        self.notifier.reconfigure(
+            self.settings.telegram_bot_token,
+            self.settings.telegram_chat_id,
+        )
+
+    def _clear_shoonya_session(self) -> None:
+        api = self.client.api
+        api.access_token = ""
+        api.susertoken = ""
+        api._quick_susertoken = ""
+        api._use_bearer = False
+        sess = getattr(api, "_session", None)
+        if sess is not None and hasattr(sess, "headers"):
+            sess.headers.pop("Authorization", None)
+        if self.auth.token_path.exists():
+            try:
+                self.auth.token_path.unlink()
+            except OSError:
+                pass
+        self.auth.last_login_status = "NOT_AUTHENTICATED"
+        self._milestone_done.pop("ws", None)
+
     def _restore_state(self) -> Optional[Dict[str, Any]]:
         state = self.state_store.load()
         if not state:
             return None
+        if isinstance(state.get("credentials"), dict) and state["credentials"]:
+            to_apply: Dict[str, Any] = {}
+            saved_clean: Dict[str, str] = {}
+            for raw_k, raw_v in state["credentials"].items():
+                key = str(raw_k).strip().lower()
+                val = str(raw_v or "").strip()
+                if key not in CREDENTIAL_KEYS or not val:
+                    continue
+                saved_clean[key] = val
+                if not str(getattr(self.settings, key, "") or "").strip():
+                    to_apply[key] = val
+            self._saved_credentials = saved_clean
+            if to_apply:
+                self.settings.apply_credential_updates(to_apply)
+            self._sync_credential_clients()
         if isinstance(state.get("config_overrides"), dict) and state["config_overrides"]:
             try:
                 applied, _ = self.settings.apply_runtime_updates(state["config_overrides"])
@@ -151,7 +202,7 @@ class AutoCrossOrchestrator:
         tok = state.get("oauth_token")
         return tok if isinstance(tok, dict) else None
 
-    def _persist_state(self) -> None:
+    def _persist_state(self, sync: bool = False) -> None:
         with self._lock:
             token_payload = None
             if self.auth.token_path.exists():
@@ -163,10 +214,11 @@ class AutoCrossOrchestrator:
             payload = {
                 "updated_at": datetime.now(IST).isoformat(timespec="seconds"),
                 "config_overrides": dict(self._runtime_config_overrides),
+                "credentials": dict(self._saved_credentials),
                 "risk": self.risk_manager.export_state(),
                 "oauth_token": token_payload,
             }
-            self.state_store.save(payload, sync=False)
+            self.state_store.save(payload, sync=sync)
 
     def _handle_reauth(self, urgent: bool = False, failed_token: str = "") -> bool:
         logger.info("Re-auth triggered (urgent=%s)", urgent)
@@ -254,6 +306,58 @@ class AutoCrossOrchestrator:
             self._persist_state()
             return applied, ignored
 
+    def update_credentials(
+        self,
+        updates: Dict[str, Any],
+        clear_shoonya: bool = False,
+        clear_telegram: bool = False,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            prev_shoonya = (
+                self.settings.shoonya_user_id,
+                self.settings.shoonya_account_id,
+                self.settings.shoonya_password,
+                self.settings.shoonya_totp_secret,
+                self.settings.shoonya_api_key,
+                self.settings.shoonya_secret_key,
+            )
+            updated = self.settings.apply_credential_updates(
+                updates,
+                clear_shoonya=clear_shoonya,
+                clear_telegram=clear_telegram,
+            )
+            self._saved_credentials = {
+                k: str(getattr(self.settings, k, "") or "").strip()
+                for k in CREDENTIAL_KEYS
+                if str(getattr(self.settings, k, "") or "").strip()
+            }
+            self._sync_credential_clients()
+            cur_shoonya = (
+                self.settings.shoonya_user_id,
+                self.settings.shoonya_account_id,
+                self.settings.shoonya_password,
+                self.settings.shoonya_totp_secret,
+                self.settings.shoonya_api_key,
+                self.settings.shoonya_secret_key,
+            )
+            if clear_shoonya or cur_shoonya != prev_shoonya:
+                self._clear_shoonya_session()
+            self._persist_state(sync=True)
+            return {
+                "updated": updated,
+                "has_shoonya_credentials": bool(
+                    self.settings.shoonya_user_id and self.settings.shoonya_secret_key
+                ),
+                "has_totp_auto_login": bool(
+                    self.settings.shoonya_user_id
+                    and self.settings.shoonya_password
+                    and self.settings.shoonya_totp_secret
+                ),
+                "has_telegram": bool(
+                    self.settings.telegram_bot_token and self.settings.telegram_chat_id
+                ),
+            }
+
     def panic_exit_all(self, reason: str = "PANIC_KILL_SWITCH") -> bool:
         ok = self.risk_manager.panic_exit_all(reason)
         if ok:
@@ -280,7 +384,7 @@ class AutoCrossOrchestrator:
             if not isinstance(row, dict) or row.get("stat") not in (None, "Ok"):
                 continue
             try:
-                t = int(datetime.strptime(row["time"], "%d-%m-%Y %H:%M:%S").replace(tzinfo=IST).timestamp())
+                t = int(IST.localize(datetime.strptime(row["time"], "%d-%m-%Y %H:%M:%S")).timestamp())
                 parsed.append((t, float(row["into"]), float(row["inth"]), float(row["intl"]), float(row["intc"])))
             except (KeyError, ValueError, TypeError):
                 continue

@@ -52,6 +52,19 @@ SENSITIVE_FIELDS = frozenset(
     }
 )
 
+CREDENTIAL_KEYS = frozenset(
+    {
+        "shoonya_user_id",
+        "shoonya_account_id",
+        "shoonya_password",
+        "shoonya_totp_secret",
+        "shoonya_api_key",
+        "shoonya_secret_key",
+        "telegram_bot_token",
+        "telegram_chat_id",
+    }
+)
+
 RUNTIME_EDITABLE_KEYS = frozenset(
     {
         "mode",
@@ -322,10 +335,53 @@ class AppSettings(BaseModel):
         raw["has_totp_auto_login"] = bool(
             self.shoonya_user_id and self.shoonya_password and self.shoonya_totp_secret
         )
+        raw["has_shoonya_password"] = bool(self.shoonya_password)
+        raw["has_shoonya_totp"] = bool(self.shoonya_totp_secret)
+        raw["has_shoonya_api_key"] = bool(self.shoonya_api_key)
+        raw["has_shoonya_secret_key"] = bool(self.shoonya_secret_key)
         raw["has_postgres"] = "postgresql" in self.database_url.lower()
         raw["has_telegram"] = bool(self.telegram_bot_token and self.telegram_chat_id)
+        raw["has_telegram_token"] = bool(self.telegram_bot_token)
         raw["pin_protected"] = bool(self.ui_pin)
         return raw
+
+    def apply_credential_updates(
+        self,
+        updates: Dict[str, Any],
+        clear_shoonya: bool = False,
+        clear_telegram: bool = False,
+    ) -> List[str]:
+        """Validate and apply Shoonya/Telegram credentials without echoing secrets."""
+        if clear_shoonya:
+            for key in (
+                "shoonya_user_id",
+                "shoonya_account_id",
+                "shoonya_password",
+                "shoonya_totp_secret",
+                "shoonya_api_key",
+                "shoonya_secret_key",
+            ):
+                setattr(self, key, "")
+        if clear_telegram:
+            self.telegram_bot_token = ""
+            self.telegram_chat_id = ""
+
+        updated: List[str] = []
+        for raw_k, raw_v in (updates or {}).items():
+            key = str(raw_k).strip().lower()
+            if key not in CREDENTIAL_KEYS:
+                continue
+            val = str(raw_v or "").strip()
+            if not val:
+                continue
+            if key in {"shoonya_user_id", "shoonya_account_id"}:
+                val = val.upper()
+            setattr(self, key, val)
+            updated.append(key)
+
+        if self.shoonya_user_id and not self.shoonya_account_id:
+            self.shoonya_account_id = self.shoonya_user_id
+        return updated
 
     def apply_runtime_updates(self, updates: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
         """Validate and apply a dictionary of runtime-editable config updates."""

@@ -36,6 +36,23 @@ class OAuthCodeRequest(BaseModel):
     code_or_url: str
 
 
+class CredentialsUpdateRequest(BaseModel):
+    shoonya_user_id: Optional[str] = None
+    shoonya_account_id: Optional[str] = None
+    shoonya_password: Optional[str] = None
+    shoonya_totp_secret: Optional[str] = None
+    shoonya_api_key: Optional[str] = None
+    shoonya_secret_key: Optional[str] = None
+    enable_telegram: Optional[bool] = None
+    telegram_bot_token: Optional[str] = None
+    telegram_chat_id: Optional[str] = None
+
+
+class CredentialsClearRequest(BaseModel):
+    clear_shoonya: bool = False
+    clear_telegram: bool = False
+
+
 def create_app(orchestrator: Any) -> FastAPI:
     app = FastAPI(title="AutoCross Trading Terminal", version="1.0.0")
     if STATIC_DIR.exists():
@@ -147,6 +164,40 @@ def create_app(orchestrator: Any) -> FastAPI:
         if not ok:
             raise HTTPException(status_code=400, detail=msg)
         return {"ok": True, "msg": msg}
+
+    @app.post("/api/auth/credentials", dependencies=[Depends(_require_pin)])
+    def update_credentials(body: CredentialsUpdateRequest) -> Dict[str, Any]:
+        updates: Dict[str, Any] = {}
+        for field in (
+            "shoonya_user_id",
+            "shoonya_account_id",
+            "shoonya_password",
+            "shoonya_totp_secret",
+            "shoonya_api_key",
+            "shoonya_secret_key",
+        ):
+            val = getattr(body, field)
+            if val is not None:
+                updates[field] = val
+
+        clear_tg = body.enable_telegram is False
+        if not clear_tg:
+            if body.telegram_bot_token is not None:
+                updates["telegram_bot_token"] = body.telegram_bot_token
+            if body.telegram_chat_id is not None:
+                updates["telegram_chat_id"] = body.telegram_chat_id
+
+        res = orchestrator.update_credentials(updates, clear_telegram=clear_tg)
+        return {"ok": True, **res}
+
+    @app.post("/api/auth/credentials/clear", dependencies=[Depends(_require_pin)])
+    def clear_credentials(body: CredentialsClearRequest) -> Dict[str, Any]:
+        res = orchestrator.update_credentials(
+            {},
+            clear_shoonya=body.clear_shoonya,
+            clear_telegram=body.clear_telegram,
+        )
+        return {"ok": True, **res}
 
     @app.get("/api/diagnostics/day")
     def diagnostics_day(day: str = Query(default="")) -> Dict[str, Any]:

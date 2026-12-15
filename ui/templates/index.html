@@ -62,6 +62,39 @@
     </div>
 
     <div class="card full">
+      <h2>Shoonya &amp; Optional Telegram Credentials (PIN Protected)</h2>
+      <div class="sub" style="margin-bottom:10px;">
+        Shoonya: <span id="cred-shoonya-state" class="mono">Checking...</span> &nbsp;|&nbsp;
+        Telegram: <span id="cred-tg-state" class="mono">Checking...</span>
+      </div>
+      <div class="cfg-grid">
+        <div class="cfg-item"><label>Shoonya User ID</label><input id="cred-uid" placeholder="e.g. FA12345" autocomplete="off" /></div>
+        <div class="cfg-item"><label>Account ID (Optional)</label><input id="cred-actid" placeholder="Defaults to User ID" autocomplete="off" /></div>
+        <div class="cfg-item"><label>Shoonya Password</label><input id="cred-pwd" type="password" placeholder="Password" autocomplete="new-password" /></div>
+        <div class="cfg-item"><label>TOTP Secret</label><input id="cred-totp" type="password" placeholder="Base32 TOTP Secret" autocomplete="off" /></div>
+        <div class="cfg-item"><label>Shoonya API Key / Client ID</label><input id="cred-apikey" type="password" placeholder="e.g. FA12345_U" autocomplete="off" /></div>
+        <div class="cfg-item"><label>Shoonya Secret Key</label><input id="cred-secret" type="password" placeholder="API Secret Key" autocomplete="off" /></div>
+      </div>
+      <div class="btn-row" style="margin-top:10px;align-items:center;">
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+          <input id="cred-tg-enable" type="checkbox" onchange="toggleTelegramInputs()" />
+          Need Telegram Alerts? (Optional — requires Bot Token &amp; Chat ID)
+        </label>
+      </div>
+      <div id="cred-tg-fields" class="cfg-grid" style="display:none;margin-top:8px;">
+        <div class="cfg-item"><label>Telegram Bot Token</label><input id="cred-tg-token" type="password" placeholder="123456:ABC..." autocomplete="off" /></div>
+        <div class="cfg-item"><label>Telegram Chat ID</label><input id="cred-tg-chat" placeholder="Your Telegram Chat ID" autocomplete="off" /></div>
+      </div>
+      <div class="btn-row" style="margin-top:10px;align-items:center;">
+        <button class="btn primary" onclick="saveCredentials(false)">Save Credentials</button>
+        <button class="btn" onclick="saveCredentials(true)">Save &amp; Auto Login</button>
+        <button class="btn danger" onclick="clearCreds('shoonya')">Clear Shoonya</button>
+        <button class="btn" onclick="clearCreds('telegram')">Clear Telegram</button>
+        <span id="cred-msg" class="sub"></span>
+      </div>
+    </div>
+
+    <div class="card full">
       <h2>Strategy &amp; Option Exit Config (Secrets Redacted)</h2>
       <div class="cfg-grid" id="cfg-grid"></div>
       <div class="btn-row" style="margin-top:10px;">
@@ -97,6 +130,103 @@ const EDITABLE = [
   "option_be_after_r","option_trail_after_r","option_trail_r","nifty_entry_start","nifty_entry_end","nifty_squareoff"
 ];
 let cfgRendered = false;
+let credInitDone = false;
+
+function toggleTelegramInputs() {
+  const on = document.getElementById("cred-tg-enable").checked;
+  document.getElementById("cred-tg-fields").style.display = on ? "grid" : "none";
+}
+
+function updateCredentialStatus(cfg) {
+  if (!cfg) return;
+  const sEl = document.getElementById("cred-shoonya-state");
+  const tEl = document.getElementById("cred-tg-state");
+  sEl.textContent = cfg.has_shoonya_credentials
+    ? `Configured (${cfg.shoonya_user_id}${cfg.has_totp_auto_login ? " + TOTP" : ""})`
+    : "Not Configured (enter credentials below)";
+  tEl.textContent = cfg.has_telegram
+    ? `Enabled (chat ${cfg.telegram_chat_id})`
+    : "Disabled (Optional)";
+
+  document.getElementById("cred-pwd").placeholder = cfg.has_shoonya_password ? "Saved (leave blank to keep)" : "Password";
+  document.getElementById("cred-totp").placeholder = cfg.has_shoonya_totp ? "Saved (leave blank to keep)" : "Base32 TOTP Secret";
+  document.getElementById("cred-apikey").placeholder = cfg.has_shoonya_api_key ? "Saved (leave blank to keep)" : "e.g. FA12345_U";
+  document.getElementById("cred-secret").placeholder = cfg.has_shoonya_secret_key ? "Saved (leave blank to keep)" : "API Secret Key";
+  document.getElementById("cred-tg-token").placeholder = cfg.has_telegram_token ? "Saved (leave blank to keep)" : "123456:ABC...";
+
+  if (!credInitDone) {
+    if (cfg.shoonya_user_id) document.getElementById("cred-uid").value = cfg.shoonya_user_id;
+    if (cfg.shoonya_account_id) document.getElementById("cred-actid").value = cfg.shoonya_account_id;
+    if (cfg.telegram_chat_id) document.getElementById("cred-tg-chat").value = cfg.telegram_chat_id;
+    document.getElementById("cred-tg-enable").checked = Boolean(cfg.has_telegram || cfg.has_telegram_token || cfg.telegram_chat_id);
+    toggleTelegramInputs();
+    credInitDone = true;
+  }
+}
+
+async function saveCredentials(andLogin) {
+  const tgEnabled = document.getElementById("cred-tg-enable").checked;
+  const payload = {
+    shoonya_user_id: document.getElementById("cred-uid").value.trim() || null,
+    shoonya_account_id: document.getElementById("cred-actid").value.trim() || null,
+    shoonya_password: document.getElementById("cred-pwd").value.trim() || null,
+    shoonya_totp_secret: document.getElementById("cred-totp").value.trim() || null,
+    shoonya_api_key: document.getElementById("cred-apikey").value.trim() || null,
+    shoonya_secret_key: document.getElementById("cred-secret").value.trim() || null,
+    enable_telegram: tgEnabled,
+    telegram_bot_token: tgEnabled ? (document.getElementById("cred-tg-token").value.trim() || null) : null,
+    telegram_chat_id: tgEnabled ? (document.getElementById("cred-tg-chat").value.trim() || null) : null,
+  };
+  const msgEl = document.getElementById("cred-msg");
+  const r = await fetch("/api/auth/credentials", {
+    method: "POST",
+    headers: pinHeaders(),
+    body: JSON.stringify(payload),
+  });
+  const d = await r.json();
+  if (!r.ok) {
+    msgEl.textContent = d.detail || "Failed saving credentials (unlock PIN first)";
+    return;
+  }
+  for (const id of ["cred-pwd", "cred-totp", "cred-apikey", "cred-secret", "cred-tg-token"]) {
+    document.getElementById(id).value = "";
+  }
+  msgEl.textContent = d.has_shoonya_credentials ? "Credentials saved." : "Saved (Shoonya User ID + Secret Key still needed).";
+  if (andLogin) {
+    await autoLogin();
+  } else {
+    refresh();
+  }
+}
+
+async function clearCreds(target) {
+  const label = target === "shoonya" ? "Shoonya credentials & active session" : "Telegram settings";
+  if (!confirm(`Clear saved ${label}?`)) return;
+  const body = target === "shoonya" ? {clear_shoonya: true} : {clear_telegram: true};
+  const r = await fetch("/api/auth/credentials/clear", {
+    method: "POST",
+    headers: pinHeaders(),
+    body: JSON.stringify(body),
+  });
+  const d = await r.json();
+  const msgEl = document.getElementById("cred-msg");
+  if (!r.ok) {
+    msgEl.textContent = d.detail || "Failed clearing credentials";
+    return;
+  }
+  if (target === "shoonya") {
+    for (const id of ["cred-uid", "cred-actid", "cred-pwd", "cred-totp", "cred-apikey", "cred-secret"]) {
+      document.getElementById(id).value = "";
+    }
+  } else {
+    document.getElementById("cred-tg-enable").checked = false;
+    document.getElementById("cred-tg-token").value = "";
+    document.getElementById("cred-tg-chat").value = "";
+    toggleTelegramInputs();
+  }
+  msgEl.textContent = `Cleared ${target} credentials.`;
+  refresh();
+}
 
 function pinHeaders() {
   const pin = document.getElementById("pin-input").value.trim();
@@ -248,6 +378,7 @@ async function refresh() {
       `;
     }
     renderCfg(s.config);
+    updateCredentialStatus(s.config);
 
     const logBox = document.getElementById("logs");
     logBox.innerHTML = (l.logs || []).map(x => {

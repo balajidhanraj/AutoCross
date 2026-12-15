@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -382,3 +382,130 @@ def test_option_exit_freshness_resets_across_trades_and_panic_exit(tmp_path: Pat
         assert orch.option_exit.opt_ok_t == 3000.0
     finally:
         orch.stop()
+
+
+def test_fetch_candles_parses_shoonya_ist_timestamps(tmp_path: Path) -> None:
+    d = datetime.now(IST).date()
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    day_str = d.strftime("%d-%m-%Y")
+
+    class _CandleFakeAPI(_FakeAPI):
+        def get_time_price_series(self, *args: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+            return [
+                {"stat": "Ok", "time": f"{day_str} 09:25:00", "into": "26010", "inth": "26020", "intl": "26005", "intc": "26015"},
+                {"stat": "Ok", "time": f"{day_str} 09:20:00", "into": "26005", "inth": "26015", "intl": "26000", "intc": "26010"},
+                {"stat": "Ok", "time": f"{day_str} 09:15:00", "into": "26000", "inth": "26010", "intl": "25995", "intc": "26005"},
+            ]
+
+    settings = _make_settings(tmp_path, mode="PAPER")
+    orch = AutoCrossOrchestrator(settings=settings)
+    fake_api = _CandleFakeAPI()
+    orch.client.api = fake_api
+    orch.auth.api = fake_api
+    try:
+        got = orch.fetch_candles(days_back=2)
+        assert got == 3
+        assert orch.ts_offset == 0
+        assert len(orch.candles_by_t) == 3
+        earliest = min(orch.candles_by_t)
+        assert datetime.fromtimestamp(earliest, IST).strftime("%H:%M") == "09:15"
+    finally:
+        orch.stop()
+
+
+def test_pin_protected_credential_setup_persistence_and_redaction(tmp_path: Path) -> None:
+    empty_overrides = {
+        "mode": "PAPER",
+        "shoonya_user_id": "",
+        "shoonya_account_id": "",
+        "shoonya_password": "",
+        "shoonya_totp_secret": "",
+        "shoonya_api_key": "",
+        "shoonya_secret_key": "",
+        "telegram_bot_token": "",
+        "telegram_chat_id": "",
+        "ui_pin": "4321",
+    }
+    settings1 = _make_settings(tmp_path, **empty_overrides)
+    orch1 = AutoCrossOrchestrator(settings=settings1)
+    app1 = create_app(orch1)
+
+    async def _run_setup() -> None:
+        transport = httpx.ASGITransport(app=app1)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            unauth = await client.post("/api/auth/credentials", json={"shoonya_user_id": "NEWUSER"})
+            assert unauth.status_code == 401
+
+            save_resp = await client.post(
+                "/api/auth/credentials",
+                headers={"X-UI-Pin": "4321"},
+                json={
+                    "shoonya_user_id": "newuser",
+                    "shoonya_password": "NEW_PASSWORD_XYZ",
+                    "shoonya_totp_secret": "NEW_TOTP_BASE32",
+                    "shoonya_api_key": "NEWUSER_U",
+                    "shoonya_secret_key": "NEW_SECRET_KEY",
+                    "enable_telegram": True,
+                    "telegram_bot_token": "888888:NEW_TG_TOKEN",
+                    "telegram_chat_id": "77777777",
+                },
+            )
+            assert save_resp.status_code == 200
+            body = save_resp.json()
+            assert body["ok"] is True
+            assert body["has_shoonya_credentials"] is True
+            assert body["has_totp_auto_login"] is True
+            assert body["has_telegram"] is True
+
+            st = await client.get("/api/status")
+            assert st.status_code == 200
+            combined_text = save_resp.text + st.text
+            for secret in (
+                "NEW_PASSWORD_XYZ",
+                "NEW_TOTP_BASE32",
+                "NEWUSER_U",
+                "NEW_SECRET_KEY",
+                "888888:NEW_TG_TOKEN",
+                "4321",
+            ):
+                assert secret not in combined_text
+            cfg = st.json()["config"]
+            assert cfg["shoonya_user_id"] == "NEWUSER"
+            assert cfg["has_shoonya_credentials"] is True
+            assert cfg["has_telegram"] is True
+
+    try:
+        asyncio.run(_run_setup())
+        assert orch1.client.api.username == "NEWUSER"
+        assert orch1.notifier.enabled is True
+    finally:
+        orch1.stop()
+
+    # Restart with empty env credentials -> saved credentials must restore from runtime state
+    settings2 = _make_settings(tmp_path, **empty_overrides)
+    orch2 = AutoCrossOrchestrator(settings=settings2)
+    app2 = create_app(orch2)
+
+    async def _run_verify_and_clear() -> None:
+        transport = httpx.ASGITransport(app=app2)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            clr = await client.post(
+                "/api/auth/credentials/clear",
+                headers={"X-UI-Pin": "4321"},
+                json={"clear_shoonya": True, "clear_telegram": True},
+            )
+            assert clr.status_code == 200
+            assert clr.json()["has_shoonya_credentials"] is False
+            assert clr.json()["has_telegram"] is False
+
+    try:
+        assert orch2.settings.shoonya_user_id == "NEWUSER"
+        assert orch2.settings.shoonya_secret_key == "NEW_SECRET_KEY"
+        assert orch2.notifier.enabled is True
+        asyncio.run(_run_verify_and_clear())
+        assert orch2.settings.shoonya_user_id == ""
+        assert orch2.settings.shoonya_secret_key == ""
+        assert orch2.notifier.enabled is False
+    finally:
+        orch2.stop()

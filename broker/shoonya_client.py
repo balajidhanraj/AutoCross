@@ -689,7 +689,7 @@ class ShoonyaClient:
                 best_c: Optional[float] = None
                 for row in series:
                     try:
-                        t = int(datetime.strptime(row["time"], "%d-%m-%Y %H:%M:%S").replace(tzinfo=IST).timestamp())
+                        t = int(IST.localize(datetime.strptime(row["time"], "%d-%m-%Y %H:%M:%S")).timestamp())
                         c_px = float(row["intc"])
                         if t > best_t:
                             best_t, best_c = t, c_px

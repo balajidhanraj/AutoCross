@@ -12,6 +12,7 @@ from engine.strategy_cross import (
     detect_timestamp_offset,
     run_day_replay,
     run_stats_report,
+    simulate_option_trade,
 )
 
 
@@ -172,3 +173,37 @@ def test_timestamp_offset_and_diagnostics() -> None:
     assert stats["candles"] == 20
     replay = run_day_replay(candles, CrossParams(warm=0), datetime(2026, 12, 7).date())
     assert len(replay) == 20
+
+
+def test_simulate_option_trade_distinguishes_trail_from_lock() -> None:
+    params = CrossParams(
+        lot_size=65,
+        risk_rupees=1500.0,
+        reward_rupees=4500.0,
+        be_after_r=1.0,
+        t1_lock_rupees=650.0,
+        trail_after_r=1.5,
+        trail_amount_r=0.5,
+    )
+    t0 = _ts(2026, 12, 8, 9, 25)
+    trade = {"dir": 1, "entry": 26000.0, "et": t0}
+
+    # Case 1: Peak hits +2600 (>= 1.5R=2250), trailing stop = 2600 - 750 = 1850; Bar 2 dips to +1625 -> TRAIL
+    candles_trail = {
+        t0 + 1 * CANDLE_SEC: _make_bar(t0 + 1 * CANDLE_SEC, 26000.0, 26080.0, 25995.0, 26070.0),
+        t0 + 2 * CANDLE_SEC: _make_bar(t0 + 2 * CANDLE_SEC, 26070.0, 26075.0, 26050.0, 26055.0),
+        t0 + 3 * CANDLE_SEC: _make_bar(t0 + 3 * CANDLE_SEC, 26055.0, 26060.0, 26040.0, 26045.0),
+    }
+    pnl_trail, how_trail = simulate_option_trade(candles_trail, trade, params, delta=0.5)
+    assert how_trail == "TRAIL"
+    assert pnl_trail == 1850.0
+
+    # Case 2: Peak hits +1787.5 (>= 1.0R=1500, < 1.5R=2250), arms LOCK=650; Bar 2 dips to +325 -> LOCK
+    candles_lock = {
+        t0 + 1 * CANDLE_SEC: _make_bar(t0 + 1 * CANDLE_SEC, 26000.0, 26055.0, 25995.0, 26045.0),
+        t0 + 2 * CANDLE_SEC: _make_bar(t0 + 2 * CANDLE_SEC, 26045.0, 26048.0, 26010.0, 26015.0),
+        t0 + 3 * CANDLE_SEC: _make_bar(t0 + 3 * CANDLE_SEC, 26015.0, 26020.0, 26005.0, 26010.0),
+    }
+    pnl_lock, how_lock = simulate_option_trade(candles_lock, trade, params, delta=0.5)
+    assert how_lock == "LOCK"
+    assert pnl_lock == 650.0

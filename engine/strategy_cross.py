@@ -637,13 +637,17 @@ def simulate_option_trade(
         pnl_adv = d * (adv - entry) * delta * qty
         pnl_fav = d * (fav - entry) * delta * qty
         stop_lvl = -risk
-        if peak >= params.be_after_r * risk:
-            stop_lvl = max(stop_lvl, lock_rupees)
+        stop_how = "STOP"
+        if peak >= params.be_after_r * risk and lock_rupees > stop_lvl:
+            stop_lvl = lock_rupees
+            stop_how = "LOCK"
         if params.trail_after_r < 100 and peak >= params.trail_after_r * risk:
-            stop_lvl = max(stop_lvl, peak - params.trail_amount_r * risk)
+            trail_lvl = peak - params.trail_amount_r * risk
+            if trail_lvl > stop_lvl:
+                stop_lvl = trail_lvl
+                stop_how = "TRAIL"
         if pnl_adv <= stop_lvl:
-            how = "STOP" if stop_lvl <= -risk else ("LOCK" if stop_lvl >= lock_rupees and peak >= params.be_after_r * risk else "TRAIL")
-            return round(stop_lvl, 2), how
+            return round(stop_lvl, 2), stop_how
         peak = max(peak, pnl_fav)
         if pnl_fav >= reward:
             return round(reward, 2), "TARGET"

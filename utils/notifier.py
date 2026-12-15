@@ -41,6 +41,24 @@ class TelegramNotifier:
         """Return True when both bot token and chat ID are configured."""
         return bool(self.bot_token and self.chat_id)
 
+    def reconfigure(self, bot_token: str = "", chat_id: str = "") -> None:
+        """Update Telegram credentials at runtime and start worker thread if newly enabled."""
+        self.bot_token = (bot_token or "").strip()
+        self.chat_id = (chat_id or "").strip()
+        if self.enabled:
+            if self._worker is None or not self._worker.is_alive():
+                self._stop_event.clear()
+                self._worker = threading.Thread(
+                    target=self._run_worker,
+                    name="telegram-notifier",
+                    daemon=True,
+                )
+                self._worker.start()
+            masked_chat = f"...{self.chat_id[-4:]}" if len(self.chat_id) > 4 else self.chat_id
+            logger.info("Telegram notifications ENABLED (chat_id=%s)", masked_chat)
+        else:
+            logger.info("Telegram notifications DISABLED")
+
     def send_async(self, message: str, prefix: str = "") -> None:
         """Enqueue a Telegram notification without blocking the caller."""
         text = f"{prefix}{message}".strip()
